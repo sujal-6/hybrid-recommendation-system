@@ -1,0 +1,51 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- Tooling caches ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# --- Secrets / local config ---
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# --- Runtime data (generated, never committed) ---
+data/*.db
+data/*.db-journal
+data/*.sqlite
+data/*.sqlite3
+logs/*
+!logs/.gitkeep
+reports/*
+!reports/.gitkeep
+
+# --- Notebooks ---
+.ipynb_checkpoints/
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini
