@@ -1,0 +1,241 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hybrid-recsys"
+version = "0.2.0"
+description = "Hybrid (content-based + collaborative) recommendation engine for jobs, internships, courses, grants, events and freelance gigs."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "sujal-6" }]
+keywords = ["recommender-system", "collaborative-filtering", "content-based", "fastapi", "streamlit"]
+dependencies = [
+  "numpy",
+  "pandas",
+  "scipy",
+  "scikit-learn",
+  "pydantic>=2",
+  "pydantic-settings>=2",
+]
+
+[project.optional-dependencies]
+api = ["fastapi", "uvicorn[standard]"]
+ui = ["streamlit", "requests"]
+sbert = ["sentence-transformers"]
+dev = [
+  "pytest>=8",
+  "pytest-cov",
+  "httpx",
+  "ruff",
+  "mypy",
+  "pre-commit",
+  "pip-audit",
+  "pandas-stubs",
+  "types-requests",
+]
+
+[project.scripts]
+hybrid-recsys-seed = "hybrid_recsys.data.seed:main"
+hybrid-recsys-evaluate = "hybrid_recsys.evaluation.offline:main"
+hybrid-recsys-benchmark = "hybrid_recsys.evaluation.vectorizer_benchmark:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hybrid_recsys"]
+
+# ----------------------------------------------------------------------------
+# Ruff: linter + formatter (replaces flake8, isort, black)
+# ----------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "PT", "RUF", "S", "N"]
+ignore = [
+  "E501",  # line length is owned by `ruff format`
+  "N803",  # ML code conventionally uses R, K, A, B for matrices and sizes
+  "N806",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["hybrid_recsys"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Security"]
+
+# ----------------------------------------------------------------------------
+# mypy: lenient globally, strict where the code is new and typed
+# ----------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+check_untyped_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = [
+  "hybrid_recsys.config",
+  "hybrid_recsys.exceptions",
+  "hybrid_recsys.domain.*",
+  "hybrid_recsys.recommenders.*",
+  "hybrid_recsys.services.*",
+]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+
+[[tool.mypy.overrides]]
+module = ["scipy.*", "sklearn.*", "sentence_transformers.*", "streamlit.*"]
+ignore_missing_imports = true
+
+# ----------------------------------------------------------------------------
+# pytest + coverage
+# ----------------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --cov --cov-report=term-missing -m 'not slow'"
+markers = [
+  "slow: tests that download models or run long benchmarks (deselected by default)",
+]
+
+[tool.coverage.run]
+source = ["hybrid_recsys"]
+branch = true
+omit = ["*/ui/*"]
+
+[tool.coverage.report]
+fail_under = 70
+show_missing = true
+exclude_lines = [
+  "pragma: no cover",
+  "if TYPE_CHECKING:",
+  "raise NotImplementedError",
+  "if __name__ == .__main__.:",
+][build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hybrid-recsys"
+version = "0.2.0"
+description = "Hybrid (content-based + collaborative) recommendation engine for jobs, internships, courses, grants, events and freelance gigs."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "sujal-6" }]
+keywords = ["recommender-system", "collaborative-filtering", "content-based", "fastapi", "streamlit"]
+dependencies = [
+  "numpy",
+  "pandas",
+  "scipy",
+  "scikit-learn",
+  "pydantic>=2",
+  "pydantic-settings>=2",
+]
+
+[project.optional-dependencies]
+api = ["fastapi", "uvicorn[standard]"]
+ui = ["streamlit", "requests"]
+sbert = ["sentence-transformers"]
+dev = [
+  "pytest>=8",
+  "pytest-cov",
+  "httpx",
+  "ruff",
+  "mypy",
+  "pre-commit",
+  "pip-audit",
+  "pandas-stubs",
+  "types-requests",
+]
+
+[project.scripts]
+hybrid-recsys-seed = "hybrid_recsys.data.seed:main"
+hybrid-recsys-evaluate = "hybrid_recsys.evaluation.offline:main"
+hybrid-recsys-benchmark = "hybrid_recsys.evaluation.vectorizer_benchmark:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hybrid_recsys"]
+
+# ----------------------------------------------------------------------------
+# Ruff: linter + formatter (replaces flake8, isort, black)
+# ----------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "PT", "RUF", "S", "N"]
+ignore = [
+  "E501",  # line length is owned by `ruff format`
+  "N803",  # ML code conventionally uses R, K, A, B for matrices and sizes
+  "N806",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["hybrid_recsys"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Security"]
+
+# ----------------------------------------------------------------------------
+# mypy: lenient globally, strict where the code is new and typed
+# ----------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+check_untyped_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = [
+  "hybrid_recsys.config",
+  "hybrid_recsys.exceptions",
+  "hybrid_recsys.domain.*",
+  "hybrid_recsys.recommenders.*",
+  "hybrid_recsys.services.*",
+]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+
+[[tool.mypy.overrides]]
+module = ["scipy.*", "sklearn.*", "sentence_transformers.*", "streamlit.*"]
+ignore_missing_imports = true
+
+# ----------------------------------------------------------------------------
+# pytest + coverage
+# ----------------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --cov --cov-report=term-missing -m 'not slow'"
+markers = [
+  "slow: tests that download models or run long benchmarks (deselected by default)",
+]
+
+[tool.coverage.run]
+source = ["hybrid_recsys"]
+branch = true
+omit = ["*/ui/*"]
+
+[tool.coverage.report]
+fail_under = 70
+show_missing = true
+exclude_lines = [
+  "pragma: no cover",
+  "if TYPE_CHECKING:",
+  "raise NotImplementedError",
+  "if __name__ == .__main__.:",
+]
