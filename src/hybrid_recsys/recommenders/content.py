@@ -1,17 +1,26 @@
+"""Content-based filtering: cosine similarity between a query vector and item vectors."""
+
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence, Set, Tuple, Union
+from typing import TypeAlias
 
 import numpy as np
+from scipy import sparse
 from scipy.sparse import csr_matrix
 from sklearn.metrics.pairwise import cosine_similarity
 
-Matrix = Union[csr_matrix, np.ndarray]
+from hybrid_recsys.domain.models import RecommendationReason, ScoredItem
+from hybrid_recsys.recommenders.ranking import mask_indices, top_k_indices
 
-@dataclass
+# scipy ships no type information, so ``csr_matrix`` is ``Any`` for mypy.
+Matrix: TypeAlias = "csr_matrix | np.ndarray"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class ContentRecommender:
-    # Content-based filtering using cosine similarity (spec).
+    """Rank items by cosine similarity to a query vector."""
 
     item_matrix: Matrix
 
@@ -20,18 +29,17 @@ class ContentRecommender:
         query_vector: Matrix,
         *,
         k: int = 10,
-        exclude: Optional[Set[int]] = None,
-    ) -> Tuple[list[int], list[float]]:
-        exclude = exclude or set()
+        exclude: Collection[int] = (),
+    ) -> list[ScoredItem]:
+        """Return up to ``k`` items, best first, never including ``exclude``."""
+        query = query_vector if sparse.issparse(query_vector) else np.asarray(query_vector)
+        if query.ndim == 1:
+            query = query.reshape(1, -1)
 
-        sims = cosine_similarity(query_vector, self.item_matrix).ravel()
-        if exclude:
-            sims[list(exclude)] = -np.inf
+        sims = np.asarray(cosine_similarity(query, self.item_matrix), dtype=np.float64).ravel()
+        mask_indices(sims, exclude)
 
-        k = min(k, sims.shape[0])
-        if k <= 0:
-            return [], []
-
-        top_idx = np.argpartition(-sims, kth=k - 1)[:k]
-        top_idx = top_idx[np.argsort(-sims[top_idx])]
-        return top_idx.tolist(), sims[top_idx].astype(float).tolist()
+        return [
+            ScoredItem(int(i), float(sims[i]), RecommendationReason.CONTENT)
+            for i in top_k_indices(sims, k)
+        ]
