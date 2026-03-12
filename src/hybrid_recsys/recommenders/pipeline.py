@@ -1,125 +1,146 @@
-from __future__ import annotations
-import json
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-import numpy as np
-from scipy.sparse import csr_matrix
-from src.core.hybrid import weighted_hybrid
-from src.data.matrices import InteractionMappings
+"""The hybrid recommender: orchestrates content, collaborative and popularity models."""
 
-@dataclass
-class Recommendation:
-    item_idx: int
-    score: float
-    reason: str
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse import csr_matrix
+
+from hybrid_recsys.data.matrices import InteractionMappings
+from hybrid_recsys.domain.models import RecommendationReason, ScoredItem, UserProfile
+from hybrid_recsys.exceptions import InvalidInputError
+from hybrid_recsys.features.vectorizers import Vectorizer
+from hybrid_recsys.recommenders.collaborative import ItemItemCollaborativeRecommender
+from hybrid_recsys.recommenders.content import ContentRecommender, Matrix
+from hybrid_recsys.recommenders.fusion import weighted_hybrid
+from hybrid_recsys.recommenders.popularity import PopularityRecommender
+
+# Each sub-model proposes this many times ``k`` candidates before fusion.
+_CANDIDATE_MULTIPLIER = 4
+
 
 class HybridRecommender:
-    # Hybrid recommender:
+    """Blend content-based and collaborative scores, falling back to popularity."""
+
     def __init__(
         self,
         *,
-        content_model,
-        collab_model,
-        vectorizer,
-        item_matrix,
-        R: csr_matrix,
+        content: ContentRecommender,
+        collaborative: ItemItemCollaborativeRecommender,
+        popularity: PopularityRecommender,
+        vectorizer: Vectorizer,
+        item_matrix: Matrix,
+        interactions: csr_matrix,
         mappings: InteractionMappings,
-        users_by_id: Dict[int, Dict[str, Any]],
-        opportunities_by_idx: List[Dict[str, Any]],
+        user_profiles: Mapping[int, UserProfile],
     ) -> None:
-        self.content = content_model
-        self.collab = collab_model
+        self.content = content
+        self.collaborative = collaborative
+        self.popularity = popularity
         self.vectorizer = vectorizer
         self.item_matrix = item_matrix
-        self.R = R
+        self.interactions = interactions
         self.mappings = mappings
-        self.users_by_id = users_by_id
-        self.opportunities_by_idx = opportunities_by_idx
-
-    def _seen_item_indices(self, user_row: int) -> set[int]:
-        row = self.R.getrow(user_row)
-        return set(row.indices.tolist())
-
-    def _content_query_vector(self, *, query: Optional[str], user_row: Optional[int], user_id: Optional[int]):
-        if query and query.strip():
-            return self.vectorizer.transform([query])
-
-        if user_id is not None:
-            u = self.users_by_id.get(int(user_id))
-            if u:
-                profile_text = (u.get("profile_text") or "").strip()
-                if profile_text:
-                    return self.vectorizer.transform([profile_text])
-
-        if user_row is not None and user_row >= 0:
-            row = self.R.getrow(user_row)
-            if row.nnz > 0:
-                idx = row.indices
-                w = row.data.astype("float32")
-
-                if hasattr(self.item_matrix, "tocsr"):
-                    mat = self.item_matrix[idx]
-                    # weighted sum -> (1, dim)
-                    centroid = mat.multiply(w.reshape(-1, 1)).sum(axis=0)
-                    return centroid
-
-                mat = np.asarray(self.item_matrix)[idx]
-                centroid = (mat * w.reshape(-1, 1)).mean(axis=0, keepdims=True)
-                return centroid
-
-        return None
+        self.user_profiles = user_profiles
 
     def recommend(
         self,
         *,
-        user_id: Optional[int] = None,
-        query: Optional[str] = None,
+        user_id: int | None = None,
+        query: str | None = None,
         k: int = 10,
         alpha: float = 0.5,
-    ) -> List[Recommendation]:
-        user_row = None
-        if user_id is not None:
-            user_row = self.mappings.user_id_to_row.get(int(user_id))
+    ) -> list[ScoredItem]:
+        """Return up to ``k`` recommendations, best first.
 
-        seen = set()
+        ``alpha`` weights content (1.0) against collaborative (0.0) scores. Items
+        the user has already interacted with are never returned.
+        """
+        if k < 1:
+            raise InvalidInputError(f"k must be at least 1, got {k!r}.")
+        if not 0.0 <= alpha <= 1.0:
+            raise InvalidInputError(f"alpha must be between 0 and 1, got {alpha!r}.")
+
+        user_row = self.mappings.user_id_to_row.get(int(user_id)) if user_id is not None else None
+        seen = self._seen_item_indices(user_row)
+        candidates = k * _CANDIDATE_MULTIPLIER
+
+        content_scores: dict[int, float] = {}
+        query_vector = self._content_query_vector(query=query, user_row=user_row, user_id=user_id)
+        if query_vector is not None:
+            hits = self.content.recommend(query_vector, k=candidates, exclude=seen)
+            content_scores = {hit.item_idx: hit.score for hit in hits}
+
+        collab_scores: dict[int, float] = {}
         if user_row is not None:
-            seen = self._seen_item_indices(user_row)
+            hits = self.collaborative.recommend(user_row, self.interactions, k=candidates)
+            collab_scores = {hit.item_idx: hit.score for hit in hits}
 
-        # Content
-        c_dict: Dict[int, float] = {}
-        qv = self._content_query_vector(query=query, user_row=user_row, user_id=user_id)
-        if qv is not None:
-            c_idx, c_sc = self.content.recommend(qv, k=k * 4, exclude=seen)
-            c_dict = dict(zip(c_idx, c_sc))
+        if not content_scores and not collab_scores:
+            return self.popularity.recommend(k=k, exclude=seen)
 
-        # Collaborative
-        cf_dict: Dict[int, float] = {}
-        if user_row is not None and self.R.shape[0] > 0:
-            idx, sc = self.collab.recommend(user_row, self.R, k=k * 4, exclude_seen=True)
-            cf_dict = dict(zip(idx, sc))
+        ranked = weighted_hybrid(content_scores, collab_scores, alpha)
+        return [
+            ScoredItem(item_idx, score, self._reason(item_idx, content_scores, collab_scores))
+            for item_idx, score in ranked[:k]
+        ]
 
-        # Fallback
-        if not c_dict and not cf_dict:
-            if self.R.nnz == 0:
-                return []
-            pop = np.asarray(self.R.sum(axis=0)).ravel()
-            pop[list(seen)] = -np.inf
-            kk = min(k, pop.shape[0])
-            top = np.argpartition(-pop, kth=kk - 1)[:kk]
-            top = top[np.argsort(-pop[top])]
-            return [
-                Recommendation(int(i), float(pop[i]), "Popular among users")
-                for i in top.tolist()
-                if np.isfinite(pop[i])
-            ]
+    @staticmethod
+    def _reason(
+        item_idx: int,
+        content_scores: Mapping[int, float],
+        collab_scores: Mapping[int, float],
+    ) -> RecommendationReason:
+        in_content = item_idx in content_scores
+        in_collab = item_idx in collab_scores
+        if in_content and not in_collab:
+            return RecommendationReason.CONTENT
+        if in_collab and not in_content:
+            return RecommendationReason.COLLABORATIVE
+        return RecommendationReason.HYBRID
 
-        ranked = weighted_hybrid(c_dict, cf_dict, alpha)
-        out: List[Recommendation] = []
-        for item_idx, score in ranked[:k]:
-            reason = "Hybrid"
-            if item_idx in c_dict and item_idx not in cf_dict:
-                reason = "Content match (text similarity)"
-            elif item_idx in cf_dict and item_idx not in c_dict:
-                reason = "Collaborative match (users like you)"
-            out.append(Recommendation(int(item_idx), float(score), reason))
-        return out
+    def _seen_item_indices(self, user_row: int | None) -> set[int]:
+        if user_row is None:
+            return set()
+        return {int(i) for i in self.interactions.getrow(user_row).indices}
+
+    def _content_query_vector(
+        self,
+        *,
+        query: str | None,
+        user_row: int | None,
+        user_id: int | None,
+    ) -> Matrix | None:
+        """Pick the best available description of what the user wants.
+
+        Priority: explicit query, then the stored profile text, then a weighted
+        centroid of the items the user interacted with.
+        """
+        if query and query.strip():
+            return self.vectorizer.transform([query])
+
+        if user_id is not None:
+            profile = self.user_profiles.get(int(user_id))
+            if profile is not None and profile.profile_text.strip():
+                return self.vectorizer.transform([profile.profile_text])
+
+        if user_row is not None:
+            row = self.interactions.getrow(user_row)
+            if row.nnz > 0:
+                return self._weighted_centroid(row.indices, row.data)
+
+        return None
+
+    def _weighted_centroid(self, item_indices: np.ndarray, weights: np.ndarray) -> Matrix:
+        """Weighted sum of item vectors as a ``(1, dim)`` matrix.
+
+        Built with a matrix product so the result is a CSR matrix or ndarray,
+        never ``np.matrix`` (which scikit-learn rejects).
+        """
+        w = np.asarray(weights, dtype=np.float64).reshape(1, -1)
+        if sparse.issparse(self.item_matrix):
+            selected = sparse.csr_matrix(self.item_matrix)[item_indices]
+            return sparse.csr_matrix(sparse.csr_matrix(w) @ selected)
+        return w @ np.asarray(self.item_matrix)[item_indices]
