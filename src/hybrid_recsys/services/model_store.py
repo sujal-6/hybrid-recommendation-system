@@ -1,99 +1,165 @@
-import json
-import pandas as pd
+"""Model lifecycle: build immutable snapshots and swap them in atomically.
 
-from src.core.vectorizer import TfidfVectorizerModel
-from src.core.content import ContentRecommender
-from src.core.collaborative import ItemItemCollaborativeRecommender
-from src.data.db import DEFAULT_DB_PATH, fetch_interactions, fetch_opportunities, fetch_users, seed_from_csv
-from src.data.matrices import build_interaction_matrix
-from src.pipelines.recommender import HybridRecommender
+A request always works on one complete, immutable :class:`ModelSnapshot`. Rebuilding
+constructs a *new* snapshot first and only then replaces the old one, so readers never
+see a half-built model, and a failed rebuild leaves the previous snapshot in service.
+"""
 
-class ModelStore:
-    opps = None
-    vectorizer = None
-    recommender = None
-    db_path = DEFAULT_DB_PATH
+from __future__ import annotations
 
-def reset_models() -> None:
-    ModelStore.opps = None
-    ModelStore.vectorizer = None
-    ModelStore.recommender = None
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
-def load_models():
-    if ModelStore.recommender:
-        return ModelStore
+from hybrid_recsys.data.db import Database
+from hybrid_recsys.data.matrices import build_interaction_matrix
+from hybrid_recsys.data.repositories import (
+    InteractionRepository,
+    OpportunityRepository,
+    UserRepository,
+)
+from hybrid_recsys.domain.models import Opportunity
+from hybrid_recsys.domain.text import build_item_texts
+from hybrid_recsys.exceptions import NoOpportunitiesError
+from hybrid_recsys.features.vectorizers import TfidfVectorizerModel
+from hybrid_recsys.logging_config import get_logger
+from hybrid_recsys.recommenders.collaborative import ItemItemCollaborativeRecommender
+from hybrid_recsys.recommenders.content import ContentRecommender
+from hybrid_recsys.recommenders.pipeline import HybridRecommender
+from hybrid_recsys.recommenders.popularity import PopularityRecommender
 
-    print(" Loading models...")
+logger = get_logger(__name__)
 
-    seed_from_csv(db_path=ModelStore.db_path)
 
-    opps = fetch_opportunities(ModelStore.db_path)
-    if opps.empty:
-        raise RuntimeError("No opportunities found. Add opportunities to the database first.")
+@dataclass(frozen=True, slots=True, eq=False)
+class ModelSnapshot:
+    """Everything needed to answer recommendation requests, frozen at build time."""
 
-    for col in ["skills_required_json", "category", "location", "opportunity_type"]:
-        if col not in opps.columns:
-            opps[col] = ""
+    # Position in this tuple is the item index used by the recommenders.
+    opportunities: tuple[Opportunity, ...]
+    recommender: HybridRecommender
+    built_at: datetime
+    n_interactions: int
 
-    def _skills_text(v: str) -> str:
-        try:
-            arr = json.loads(v) if v else []
-            return " ".join(arr) if isinstance(arr, list) else str(arr)
-        except Exception:
-            return str(v or "")
 
-    opps = opps.copy()
-    opps["skills_text"] = opps["skills_required_json"].apply(_skills_text)
-    opps["full_text"] = (
-        opps["title"].astype(str)
-        + " "
-        + opps["description"].astype(str)
-        + " "
-        + opps["skills_text"].astype(str)
-        + " "
-        + opps["category"].astype(str)
-        + " "
-        + opps["location"].astype(str)
-        + " "
-        + opps["opportunity_type"].astype(str)
-    ).fillna("")
+@dataclass(frozen=True, slots=True)
+class ModelStatus:
+    """A cheap, serialisable summary for readiness checks."""
 
-    # Content model (TF-IDF + cosine)
+    ready: bool
+    stale: bool
+    built_at: datetime | None
+    opportunities: int
+    interactions: int
+
+
+def build_snapshot(db: Database) -> ModelSnapshot:
+    """Read the database and train every model.
+
+    Raises :class:`NoOpportunitiesError` when the catalogue is empty.
+    """
+    started = time.perf_counter()
+
+    opportunities = OpportunityRepository(db).list_all()
+    if not opportunities:
+        raise NoOpportunitiesError()
+
     vectorizer = TfidfVectorizerModel()
-    item_matrix = vectorizer.fit_transform(opps["full_text"].tolist())
-    content_model = ContentRecommender(item_matrix)
+    item_matrix = vectorizer.fit_transform(build_item_texts(opportunities))
 
-    # Collaborative model (item-item implicit)
-    users = fetch_users(ModelStore.db_path)
-    interactions = fetch_interactions(ModelStore.db_path)
-    R, mappings = build_interaction_matrix(opportunities=opps, interactions=interactions)
-    collab_model = ItemItemCollaborativeRecommender().fit(R) if R.shape[0] > 0 else ItemItemCollaborativeRecommender()
-
-    # Simple user cache for cold-start profile-based recommendations
-    users_by_id = {}
-    if not users.empty:
-        for _, r in users.iterrows():
-            users_by_id[int(r["user_id"])] = {
-                "profile_text": str(r.get("profile_text", "") or ""),
-                "skills_json": str(r.get("skills_json", "") or "[]"),
-                "interests_json": str(r.get("interests_json", "") or "[]"),
-                "experience": str(r.get("experience", "") or ""),
-            }
-
-    opportunities_by_idx = opps.to_dict(orient="records")
-
-    ModelStore.opps = opps
-    ModelStore.vectorizer = vectorizer
-    ModelStore.recommender = HybridRecommender(
-        content_model=content_model,
-        collab_model=collab_model,
-        vectorizer=vectorizer,
-        item_matrix=item_matrix,
-        R=R,
-        mappings=mappings,
-        users_by_id=users_by_id,
-        opportunities_by_idx=opportunities_by_idx,
+    interactions = InteractionRepository(db).list_all()
+    matrix, mappings = build_interaction_matrix(
+        opportunity_ids=[o.opportunity_id for o in opportunities],
+        interactions=interactions,
     )
 
-    print(" Models loaded")
-    return ModelStore
+    recommender = HybridRecommender(
+        content=ContentRecommender(item_matrix),
+        collaborative=ItemItemCollaborativeRecommender().fit(matrix),
+        popularity=PopularityRecommender.from_matrix(matrix),
+        vectorizer=vectorizer,
+        item_matrix=item_matrix,
+        interactions=matrix,
+        mappings=mappings,
+        user_profiles={profile.user_id: profile for profile in UserRepository(db).list_all()},
+    )
+
+    logger.info(
+        "Models built: %d opportunities, %d interactions, %d users with interactions (%.0f ms).",
+        len(opportunities),
+        len(interactions),
+        matrix.shape[0],
+        (time.perf_counter() - started) * 1000,
+    )
+    return ModelSnapshot(
+        opportunities=tuple(opportunities),
+        recommender=recommender,
+        built_at=datetime.now(UTC),
+        n_interactions=len(interactions),
+    )
+
+
+class ModelStore:
+    """Holds the current snapshot; thread-safe, lazily built, atomically replaced."""
+
+    def __init__(self, builder: Callable[[], ModelSnapshot]) -> None:
+        self._builder = builder
+        self._build_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._snapshot: ModelSnapshot | None = None
+        self._data_version = 0
+        self._stale = False
+
+    @property
+    def snapshot(self) -> ModelSnapshot | None:
+        """The current snapshot, or ``None`` if nothing has been built yet."""
+        return self._snapshot
+
+    def get(self) -> ModelSnapshot:
+        """Return the current snapshot, building it first if there is none.
+
+        Concurrent first requests wait for a single build instead of each running one.
+        """
+        snapshot = self._snapshot
+        if snapshot is not None:
+            return snapshot
+        with self._build_lock:
+            snapshot = self._snapshot
+            if snapshot is None:
+                snapshot = self._build_and_install()
+            return snapshot
+
+    def rebuild(self) -> ModelSnapshot:
+        """Build a fresh snapshot and swap it in. On failure the old one stays active."""
+        with self._build_lock:
+            return self._build_and_install()
+
+    def mark_stale(self) -> None:
+        """Record that the database changed after the current snapshot was built."""
+        with self._state_lock:
+            self._data_version += 1
+            self._stale = True
+
+    def status(self) -> ModelStatus:
+        snapshot = self._snapshot
+        if snapshot is None:
+            return ModelStatus(False, self._stale, None, 0, 0)
+        return ModelStatus(
+            ready=True,
+            stale=self._stale,
+            built_at=snapshot.built_at,
+            opportunities=len(snapshot.opportunities),
+            interactions=snapshot.n_interactions,
+        )
+
+    def _build_and_install(self) -> ModelSnapshot:
+        with self._state_lock:
+            version_at_start = self._data_version
+        snapshot = self._builder()
+        with self._state_lock:
+            self._snapshot = snapshot
+            # Writes that landed while we were building are not in this snapshot.
+            self._stale = self._data_version != version_at_start
+        return snapshot
