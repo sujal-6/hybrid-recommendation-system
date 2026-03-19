@@ -12,7 +12,7 @@ from scipy.sparse import csr_matrix
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from hybrid_recsys.exceptions import ConfigurationError, ModelNotReadyError
+from hybrid_recsys.exceptions import ConfigurationError, InvalidInputError, ModelNotReadyError
 
 # scipy ships no type information, so ``csr_matrix`` is ``Any`` for mypy.
 FeatureMatrix: TypeAlias = "csr_matrix | np.ndarray"
@@ -28,6 +28,27 @@ def basic_preprocess(text: str) -> str:
     text = _URL_RE.sub(" ", text)
     text = _NON_ALNUM_RE.sub(" ", text)
     return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _fit_tfidf(tfidf: TfidfVectorizer, texts: list[str]) -> Any:
+    """Fit ``tfidf`` and return the matrix.
+
+    A corpus made only of stop words ("Only one") leaves scikit-learn with an empty
+    vocabulary. Retry once without stop-word removal so tiny or unusual catalogues
+    still work; if there is still nothing to learn from, say so clearly.
+    """
+    try:
+        return tfidf.fit_transform(texts)
+    except ValueError as exc:
+        if "empty vocabulary" not in str(exc):
+            raise
+    tfidf.set_params(stop_words=None)
+    try:
+        return tfidf.fit_transform(texts)
+    except ValueError as exc:
+        raise InvalidInputError(
+            "The opportunity texts contain no usable words; add titles or descriptions."
+        ) from exc
 
 
 class TextNormalizer(Protocol):
@@ -67,7 +88,7 @@ class TfidfVectorizerModel(Vectorizer):
         self._fitted = False
 
     def fit_transform(self, corpus: Sequence[str]) -> csr_matrix:
-        matrix = self._tfidf.fit_transform(list(corpus))
+        matrix = _fit_tfidf(self._tfidf, list(corpus))
         self._fitted = True
         return matrix.tocsr()
 
@@ -110,7 +131,7 @@ class TfidfSvdVectorizerModel(Vectorizer):
         self._reduce = False
 
     def fit_transform(self, corpus: Sequence[str]) -> np.ndarray:
-        tfidf = self._tfidf.fit_transform(list(corpus))
+        tfidf = _fit_tfidf(self._tfidf, list(corpus))
         n_samples, n_features = tfidf.shape
         self._reduce = n_samples > 2 and n_features > self._svd.n_components
         vectors = self._svd.fit_transform(tfidf) if self._reduce else tfidf.toarray()
