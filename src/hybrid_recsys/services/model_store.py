@@ -14,21 +14,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from hybrid_recsys.data.db import Database
-from hybrid_recsys.data.matrices import build_interaction_matrix
 from hybrid_recsys.data.repositories import (
     InteractionRepository,
     OpportunityRepository,
     UserRepository,
 )
 from hybrid_recsys.domain.models import Opportunity
-from hybrid_recsys.domain.text import build_item_texts
 from hybrid_recsys.exceptions import NoOpportunitiesError
-from hybrid_recsys.features.vectorizers import TfidfVectorizerModel
 from hybrid_recsys.logging_config import get_logger
-from hybrid_recsys.recommenders.collaborative import ItemItemCollaborativeRecommender
-from hybrid_recsys.recommenders.content import ContentRecommender
+from hybrid_recsys.recommenders.factory import build_hybrid_recommender
 from hybrid_recsys.recommenders.pipeline import HybridRecommender
-from hybrid_recsys.recommenders.popularity import PopularityRecommender
 
 logger = get_logger(__name__)
 
@@ -66,23 +61,10 @@ def build_snapshot(db: Database) -> ModelSnapshot:
     if not opportunities:
         raise NoOpportunitiesError()
 
-    vectorizer = TfidfVectorizerModel()
-    item_matrix = vectorizer.fit_transform(build_item_texts(opportunities))
-
     interactions = InteractionRepository(db).list_all()
-    matrix, mappings = build_interaction_matrix(
-        opportunity_ids=[o.opportunity_id for o in opportunities],
+    recommender = build_hybrid_recommender(
+        opportunities=opportunities,
         interactions=interactions,
-    )
-
-    recommender = HybridRecommender(
-        content=ContentRecommender(item_matrix),
-        collaborative=ItemItemCollaborativeRecommender().fit(matrix),
-        popularity=PopularityRecommender.from_matrix(matrix),
-        vectorizer=vectorizer,
-        item_matrix=item_matrix,
-        interactions=matrix,
-        mappings=mappings,
         user_profiles={profile.user_id: profile for profile in UserRepository(db).list_all()},
     )
 
@@ -90,7 +72,7 @@ def build_snapshot(db: Database) -> ModelSnapshot:
         "Models built: %d opportunities, %d interactions, %d users with interactions (%.0f ms).",
         len(opportunities),
         len(interactions),
-        matrix.shape[0],
+        recommender.interactions.shape[0],
         (time.perf_counter() - started) * 1000,
     )
     return ModelSnapshot(
