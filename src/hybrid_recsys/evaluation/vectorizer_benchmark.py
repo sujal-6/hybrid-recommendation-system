@@ -1,258 +1,264 @@
-import json
-import os
-import sys
+"""Compare text vectorisers for content-based recommendation (``hybrid-recsys-benchmark``).
+
+Each vectoriser represents the catalogue; a user's training history is turned into a
+query and the user's already-seen items are excluded before ranking. Metrics are
+computed against the held-out interactions and written as an HTML report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Dict, List, Optional
-import numpy as np
-import pandas as pd
-from sklearn.model_selection import train_test_split
-sys.path.append(os.path.abspath("."))
-from src.core.content import ContentRecommender
-from src.core.vectorizer import SbertVectorizerModel, TfidfSvdVectorizerModel, TfidfVectorizerModel
-from src.data.db import DEFAULT_DB_PATH, fetch_interactions, fetch_opportunities, seed_from_csv
-from src.data.matrices import build_interaction_matrix
-from src.evaluation.metrics import f1_score_at_k, ndcg, precision_at_k, recall_at_k
+from datetime import UTC, datetime
+from pathlib import Path
 
-@dataclass
-class VectorizationResult:
+from hybrid_recsys.config import get_settings
+from hybrid_recsys.data.db import Database
+from hybrid_recsys.data.matrices import build_interaction_matrix
+from hybrid_recsys.data.repositories import InteractionRepository, OpportunityRepository
+from hybrid_recsys.evaluation.offline import Ranker, build_ground_truth, evaluate_ranker
+from hybrid_recsys.evaluation.splits import SplitStrategy, split_interactions
+from hybrid_recsys.exceptions import InvalidInputError, NoOpportunitiesError, RecsysError
+from hybrid_recsys.features.vectorizers import (
+    SbertVectorizerModel,
+    TfidfSvdVectorizerModel,
+    TfidfVectorizerModel,
+    Vectorizer,
+)
+from hybrid_recsys.logging_config import configure_logging, get_logger
+from hybrid_recsys.recommenders.factory import build_hybrid_recommender
+from hybrid_recsys.recommenders.pipeline import HybridRecommender
+
+logger = get_logger(__name__)
+
+DEFAULT_REPORT_PATH = Path("reports") / "vectorization_report.html"
+
+
+@dataclass(frozen=True, slots=True)
+class VectorizerResult:
+    """Metrics for one vectoriser, or the reason it could not be evaluated."""
+
     name: str
-    precision: float
-    recall: float
-    f1: float
-    ndcg: float
+    users: int = 0
+    precision: float = 0.0
+    recall: float = 0.0
+    f1: float = 0.0
+    ndcg: float = 0.0
+    error: str | None = None
 
-def evaluate_vectorizer(
-    vectorizer_name: str,
-    vectorizer,
-    opportunities: pd.DataFrame,
-    train_interactions: pd.DataFrame,
-    test_interactions: pd.DataFrame,
-    mappings,
-    K: int = 5,
-) -> VectorizationResult:
-    print(f"  Evaluating {vectorizer_name}...")
-    opps = opportunities.copy()
-    for col in ["skills_required_json", "category", "location", "opportunity_type"]:
-        if col not in opps.columns:
-            opps[col] = ""
 
-    opps["full_text"] = (
-        opps["title"].astype(str)
-        + " "
-        + opps["description"].astype(str)
-        + " "
-        + opps["skills_required_json"].astype(str)
-        + " "
-        + opps["category"].astype(str)
-        + " "
-        + opps["location"].astype(str)
-        + " "
-        + opps["opportunity_type"].astype(str)
-    ).fillna("")
+def default_vectorizers() -> dict[str, Callable[[], Vectorizer]]:
+    """The vectorisers compared by default. SBERT needs the optional ``sbert`` extra."""
+    return {
+        "TF-IDF": TfidfVectorizerModel,
+        "TF-IDF+SVD": lambda: TfidfSvdVectorizerModel(n_components=128),
+        "SBERT": SbertVectorizerModel,
+    }
 
-    # Vectorizer
-    item_matrix = vectorizer.fit_transform(opps["full_text"].tolist())
-    content_model = ContentRecommender(item_matrix)
 
-    test_df = test_interactions.copy()
-    test_df["item_idx"] = test_df["opportunity_id"].astype(int).map(mappings.opportunity_id_to_col)
-    test_df = test_df.dropna()
-    test_df["item_idx"] = test_df["item_idx"].astype(int)
+def _content_only_ranker(recommender: HybridRecommender, k: int) -> Ranker:
+    """Rank by content similarity alone (``alpha=1``), using the user's training history."""
 
-    ground_truth = {}
-    for uid, group in test_df.groupby("user_id"):
-        items = set(group["item_idx"].tolist())
-        if items:
-            ground_truth[int(uid)] = items
-    metrics = {"p": [], "r": [], "f1": [], "ndcg": []}
+    def rank(user_id: int) -> list[int]:
+        hits = recommender.recommend(user_id=user_id, k=k, alpha=1.0)
+        return [hit.item_idx for hit in hits]
 
-    for uid, relevant in ground_truth.items():
-        user_train = train_interactions[train_interactions["user_id"] == uid]
-        if user_train.empty:
-            continue
+    return rank
 
-        user_train = user_train.copy()
-        user_train["item_idx"] = user_train["opportunity_id"].astype(int).map(mappings.opportunity_id_to_col)
-        user_train = user_train.dropna()
-        if user_train.empty:
-            continue
-        history_idx = user_train["item_idx"].astype(int).tolist()
-        if not history_idx:
-            continue
-        if hasattr(item_matrix, "tocsr"):
-            # Sparse matrix
-            mat = item_matrix[history_idx]
-            query_vec = mat.mean(axis=0)
-        else:
-            # Dense matrix
-            mat = np.asarray(item_matrix)[history_idx]
-            query_vec = mat.mean(axis=0, keepdims=True)
 
-        # Get recommendations
-        rec_idx, _ = content_model.recommend(query_vec, k=K * 2)
-        rec_items = rec_idx[:K]
+def run_benchmark(
+    db: Database,
+    *,
+    k: int = 5,
+    split: SplitStrategy = "random",
+    test_size: float = 0.2,
+    seed: int = 42,
+    vectorizers: Mapping[str, Callable[[], Vectorizer]] | None = None,
+) -> list[VectorizerResult]:
+    """Evaluate every vectoriser on the same split.
 
-        metrics["p"].append(precision_at_k(rec_items, relevant, K))
-        metrics["r"].append(recall_at_k(rec_items, relevant, K))
-        metrics["f1"].append(f1_score_at_k(rec_items, relevant, K))
-        metrics["ndcg"].append(ndcg(rec_items, relevant, K))
+    A vectoriser that cannot run (for example SBERT without ``sentence-transformers``)
+    is reported with its error instead of aborting the whole comparison.
+    """
+    if k < 1:
+        raise InvalidInputError(f"k must be at least 1, got {k!r}.")
 
-    if not metrics["p"]:
-        return VectorizationResult(vectorizer_name, 0.0, 0.0, 0.0, 0.0)
+    opportunities = OpportunityRepository(db).list_all()
+    if not opportunities:
+        raise NoOpportunitiesError()
+    interactions = InteractionRepository(db).list_all()
+    if not interactions:
+        raise InvalidInputError("No interactions found; cannot evaluate.")
 
-    return VectorizationResult(
-        name=vectorizer_name,
-        precision=np.mean(metrics["p"]),
-        recall=np.mean(metrics["r"]),
-        f1=np.mean(metrics["f1"]),
-        ndcg=np.mean(metrics["ndcg"]),
+    parts = split_interactions(interactions, strategy=split, test_size=test_size, seed=seed)
+    _, mappings = build_interaction_matrix(
+        opportunity_ids=[o.opportunity_id for o in opportunities], interactions=parts.train
     )
+    truth = build_ground_truth(parts.test, mappings)
+    if not truth:
+        raise InvalidInputError("No users with both training history and test interactions.")
 
-def generate_html_report(results: List[VectorizationResult], output_path: str, K: int = 5) -> None:
-    # HTML report for vectorization comparison
-    html = f"""<!DOCTYPE html>
-<html>
+    results: list[VectorizerResult] = []
+    for name, factory in (vectorizers or default_vectorizers()).items():
+        logger.info("Evaluating %s", name)
+        try:
+            # No stored profiles: queries come from each user's training history only.
+            recommender = build_hybrid_recommender(
+                opportunities=opportunities,
+                interactions=parts.train,
+                user_profiles={},
+                vectorizer=factory(),
+            )
+
+            summary = evaluate_ranker(name, _content_only_ranker(recommender, k), truth, k)
+        except (RecsysError, OSError) as exc:
+            logger.warning("%s skipped: %s", name, exc)
+            results.append(VectorizerResult(name=name, error=str(exc)))
+            continue
+        results.append(
+            VectorizerResult(
+                name=name,
+                users=summary.users,
+                precision=summary.precision,
+                recall=summary.recall,
+                f1=summary.f1,
+                ndcg=summary.ndcg,
+            )
+        )
+    return results
+
+
+_STYLE = """
+body { font-family: Arial, sans-serif; margin: 2rem; background-color: #f5f5f5; }
+.container { max-width: 900px; margin: 0 auto; background: white; padding: 2rem;
+  border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+h1 { color: #333; border-bottom: 3px solid #4CAF50; padding-bottom: 0.5rem; }
+h2 { color: #555; margin-top: 2rem; }
+table { border-collapse: collapse; width: 100%; margin-top: 1rem; }
+th, td { border: 1px solid #ddd; padding: 0.75rem; text-align: center; }
+th { background-color: #4CAF50; color: white; font-weight: bold; }
+tr:nth-child(even) { background-color: #f9f9f9; }
+.metric { font-weight: bold; color: #2196F3; }
+.skipped { color: #999; font-style: italic; }
+.summary { margin-top: 2rem; padding: 1rem; background-color: #e8f5e9;
+  border-left: 4px solid #4CAF50; }
+"""
+
+
+def render_html_report(
+    results: Sequence[VectorizerResult], *, k: int, generated_at: datetime
+) -> str:
+    """Render the comparison as a standalone HTML page. All dynamic text is escaped."""
+    rows: list[str] = []
+    for r in results:
+        name = html.escape(r.name)
+        if r.error is not None:
+            rows.append(
+                f"<tr><td><strong>{name}</strong></td>"
+                f'<td colspan="4" class="skipped">Not evaluated: {html.escape(r.error)}</td></tr>'
+            )
+        else:
+            rows.append(
+                f"<tr><td><strong>{name}</strong></td>"
+                f'<td class="metric">{r.precision:.4f}</td>'
+                f'<td class="metric">{r.recall:.4f}</td>'
+                f'<td class="metric">{r.f1:.4f}</td>'
+                f'<td class="metric">{r.ndcg:.4f}</td></tr>'
+            )
+
+    evaluated = [r for r in results if r.error is None]
+    if evaluated:
+        best = max(evaluated, key=lambda r: r.f1)
+        best_line = (
+            f"<p><strong>Best performing vectorizer:</strong> {html.escape(best.name)} "
+            f"(F1-Score: {best.f1:.4f})</p>"
+        )
+    else:
+        best_line = "<p>No vectorizer could be evaluated.</p>"
+
+    stamp = generated_at.strftime("%Y-%m-%d %H:%M:%S %Z").strip()
+    body = "\n".join(rows)
+    return f"""<!DOCTYPE html>
+<html lang="en">
 <head>
-    <meta charset="utf-8" />
-    <title>Vectorization Comparison Report</title>
-    <style>
-        body {{ font-family: Arial, sans-serif; margin: 2rem; background-color: #f5f5f5; }}
-        .container {{ max-width: 900px; margin: 0 auto; background: white; padding: 2rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
-        h1 {{ color: #333; border-bottom: 3px solid #4CAF50; padding-bottom: 0.5rem; }}
-        h2 {{ color: #555; margin-top: 2rem; }}
-        table {{ border-collapse: collapse; width: 100%; margin-top: 1rem; }}
-        th, td {{ border: 1px solid #ddd; padding: 0.75rem; text-align: center; }}
-        th {{ background-color: #4CAF50; color: white; font-weight: bold; }}
-        tr:nth-child(even) {{ background-color: #f9f9f9; }}
-        tr:hover {{ background-color: #f1f1f1; }}
-        .metric {{ font-weight: bold; color: #2196F3; }}
-        .summary {{ margin-top: 2rem; padding: 1rem; background-color: #e8f5e9; border-left: 4px solid #4CAF50; }}
-    </style>
+<meta charset="utf-8">
+<title>Vectorization Comparison Report</title>
+<style>{_STYLE}</style>
 </head>
 <body>
-    <div class="container">
-        <h1>Vectorization Comparison Report</h1>
-        <p><strong>Evaluation Metric:</strong> K = {K}</p>
-        <p><strong>Date:</strong> {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
-        
-        <h2>Performance Metrics</h2>
-        <table>
-            <thead>
-                <tr>
-                    <th>Vectorizer</th>
-                    <th>Precision@K</th>
-                    <th>Recall@K</th>
-                    <th>F1-Score@K</th>
-                    <th>NDCG@K</th>
-                </tr>
-            </thead>
-            <tbody>
-"""
-    for r in results:
-        html += f"""
-                <tr>
-                    <td><strong>{r.name}</strong></td>
-                    <td class="metric">{r.precision:.4f}</td>
-                    <td class="metric">{r.recall:.4f}</td>
-                    <td class="metric">{r.f1:.4f}</td>
-                    <td class="metric">{r.ndcg:.4f}</td>
-                </tr>
-"""
-
-    # Best performer
-    best = max(results, key=lambda x: x.f1)
-    html += f"""
-            </tbody>
-        </table>
-        
-        <div class="summary">
-            <h2>Summary</h2>
-            <p><strong>Best Performing Vectorizer:</strong> {best.name} (F1-Score: {best.f1:.4f})</p>
-            <p><strong>Analysis:</strong></p>
-            <ul>
-                <li><strong>TF-IDF:</strong> Fast, interpretable, good baseline for text similarity</li>
-                <li><strong>TF-IDF + SVD:</strong> Dimensionality reduction can improve generalization on sparse data</li>
-                <li><strong>SBERT:</strong> Semantic embeddings capture meaning better but require more computation</li>
-            </ul>
-        </div>
-    </div>
+<div class="container">
+<h1>Vectorization Comparison Report</h1>
+<p><strong>Evaluation cut-off:</strong> K = {k}</p>
+<p><strong>Generated:</strong> {html.escape(stamp)}</p>
+<h2>Performance metrics</h2>
+<table>
+<thead><tr><th>Vectorizer</th><th>Precision@K</th><th>Recall@K</th><th>F1-Score@K</th>\
+<th>NDCG@K</th></tr></thead>
+<tbody>
+{body}
+</tbody>
+</table>
+<div class="summary">
+<h2>Summary</h2>
+{best_line}
+<ul>
+<li><strong>TF-IDF:</strong> fast, interpretable, a good baseline for text similarity.</li>
+<li><strong>TF-IDF + SVD:</strong> dimensionality reduction can help generalisation on sparse data.</li>
+<li><strong>SBERT:</strong> semantic embeddings capture meaning better but cost more to compute.</li>
+</ul>
+</div>
+</div>
 </body>
 </html>
 """
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"✅ Report saved to {output_path}")
+
+def write_report(results: Sequence[VectorizerResult], output_path: Path, *, k: int) -> Path:
+    """Write the HTML report, creating parent directories, and return its path."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        render_html_report(results, k=k, generated_at=datetime.now(UTC)), encoding="utf-8"
+    )
+    return output_path
 
 
-def run_comparison(K: int = 5, output_path: Optional[str] = None) -> List[VectorizationResult]:
-    """Run vectorization comparison"""
-    print("🔹 Starting Vectorization Comparison")
-    print(f"K = {K}")
+def main(argv: Sequence[str] | None = None) -> int:
+    """Command-line entry point."""
+    parser = argparse.ArgumentParser(
+        prog="hybrid-recsys-benchmark",
+        description="Compare text vectorisers for content-based recommendation.",
+    )
+    parser.add_argument("--db", type=Path, help="SQLite database file (default: from settings).")
+    parser.add_argument("-k", type=int, default=5, help="List length K (default: 5).")
+    parser.add_argument("--split", choices=["random", "leave_one_out"], default="random")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_PATH, help="HTML report path.")
+    args = parser.parse_args(argv)
 
-    # Load data
-    seed_from_csv(db_path=DEFAULT_DB_PATH)
-    opps = fetch_opportunities(DEFAULT_DB_PATH)
-    if opps.empty:
-        print(" No opportunities found")
-        return []
-
-    interactions = fetch_interactions(DEFAULT_DB_PATH)
-    if interactions.empty:
-        print(" No interactions found")
-        return []
-
-    # Train/test split
-    train_df, test_df = train_test_split(interactions, test_size=0.2, random_state=42)
-
-    # Build mappings
-    _, mappings = build_interaction_matrix(opportunities=opps, interactions=train_df)
-
-    # Evaluate each vectorizer
-    results = []
-
-    # 1. TF-IDF (primary)
-    print("\n1. TF-IDF Vectorizer")
+    settings = get_settings()
+    configure_logging(settings.log_level, json_format=settings.log_json)
     try:
-        tfidf_vec = TfidfVectorizerModel()
-        result = evaluate_vectorizer("TF-IDF", tfidf_vec, opps, train_df, test_df, mappings, K)
-        results.append(result)
-        print(f" Precision@{K}: {result.precision:.4f}, Recall@{K}: {result.recall:.4f}, F1: {result.f1:.4f}")
-    except Exception as e:
-        print(f" Error: {e}")
+        results = run_benchmark(
+            Database(args.db or settings.database_path),
+            k=args.k,
+            split=args.split,
+            seed=args.seed,
+        )
+    except RecsysError as exc:
+        logger.error("Benchmark failed: %s", exc)
+        return 1
 
-    # 2. TF-IDF + SVD
-    print("\n2. TF-IDF + SVD Vectorizer")
-    try:
-        tfidf_svd_vec = TfidfSvdVectorizerModel(n_components=128)
-        result = evaluate_vectorizer("TF-IDF+SVD", tfidf_svd_vec, opps, train_df, test_df, mappings, K)
-        results.append(result)
-        print(f" Precision@{K}: {result.precision:.4f}, Recall@{K}: {result.recall:.4f}, F1: {result.f1:.4f}")
-    except Exception as e:
-        print(f" Error: {e}")
+    path = write_report(results, args.output, k=args.k)
+    for r in results:
+        if r.error is not None:
+            print(f"{r.name}: not evaluated ({r.error})")
+        else:
+            print(f"{r.name}: F1={r.f1:.4f}  NDCG={r.ndcg:.4f}  users={r.users}")
+    print(f"Report saved to {path}")
+    return 0
 
-    # 3. SBERT (optional, analysis only)
-    print("\n3. SBERT Vectorizer (optional)")
-    try:
-        sbert_vec = SbertVectorizerModel()
-        result = evaluate_vectorizer("SBERT", sbert_vec, opps, train_df, test_df, mappings, K)
-        results.append(result)
-        print(f" Precision@{K}: {result.precision:.4f}, Recall@{K}: {result.recall:.4f}, F1: {result.f1:.4f}")
-    except Exception as e:
-        print(f" SBERT not available (requires sentence-transformers): {e}")
-
-    # Report
-    if output_path is None:
-        output_path = os.path.join("reports", "vectorization_report.html")
-
-    if results:
-        generate_html_report(results, output_path, K)
-        print(f"\nComparison complete. Results:")
-        for r in results:
-            print(f"   {r.name}: F1={r.f1:.4f}, NDCG={r.ndcg:.4f}")
-
-    return results
 
 if __name__ == "__main__":
-    run_comparison(K=5)
+    raise SystemExit(main())
