@@ -1,162 +1,247 @@
+"""Streamlit dashboard.
+
+Start the API first, then run::
+
+    streamlit run src/hybrid_recsys/ui/dashboard/app.py
+
+The API address and optional key come from ``HYBRID_RECSYS_API_BASE_URL`` and
+``HYBRID_RECSYS_API_KEY`` (or a ``.env`` file).
+"""
+
+from __future__ import annotations
+
 import streamlit as st
-import requests
 
-st.set_page_config("Opportunity Recommender", layout="wide")
-st.title(" Opportunity Recommendation System")
+from hybrid_recsys.config import get_settings
+from hybrid_recsys.ui.dashboard.client import ApiClient, ApiConnectionError, ApiError
 
-API_BASE = "http://127.0.0.1:8000"
+PAGES = ("Recommendations", "Add Opportunity", "Add User", "Record Interaction")
+OPPORTUNITY_TYPES = ("", "job", "internship", "course", "grant", "event", "freelance")
+EVENT_TYPES = ("view", "click", "save", "apply", "implicit")
+RELOAD_HINT = "Use **Reload models** in the sidebar to include this in recommendations."
 
-# Sidebar navigation
-page = st.sidebar.selectbox("Navigation", ["Recommendations", "Add Opportunity", "Add User", "Record Interaction"])
 
-if page == "Recommendations":
+@st.cache_resource
+def get_client() -> ApiClient:
+    return ApiClient.from_settings(get_settings())
+
+
+def split_csv(text: str) -> list[str]:
+    """Split a comma-separated field into trimmed, non-empty items."""
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def show_error(exc: Exception) -> None:
+    """Render an API or connection failure as a readable message."""
+    if isinstance(exc, ApiConnectionError):
+        st.error(str(exc))
+    elif isinstance(exc, ApiError):
+        st.error(f"{exc.detail} (HTTP {exc.status_code})")
+    else:
+        raise exc
+
+
+def render_navigation() -> str:
+    st.sidebar.title("Navigation")
+    return str(st.sidebar.selectbox("Page", PAGES, label_visibility="collapsed"))
+
+
+def render_model_panel(client: ApiClient) -> None:
+    """Show model status and the reload button.
+
+    Called after the page body has run, so the status reflects what the page just
+    did (for example data that was added a moment ago).
+    """
+    st.sidebar.divider()
+    st.sidebar.subheader("Models")
+
+    if st.sidebar.button("Reload models"):
+        try:
+            count = client.reload()
+            st.sidebar.success(f"Models rebuilt from {count} opportunities.")
+        except (ApiError, ApiConnectionError) as exc:
+            st.sidebar.error(str(exc))
+
+    try:
+        status = client.readiness()
+    except (ApiError, ApiConnectionError) as exc:
+        st.sidebar.error(str(exc))
+        return
+    if not status.ready:
+        st.sidebar.warning("Not built yet. Add opportunities, then reload.")
+    elif status.stale:
+        st.sidebar.warning("Data changed since the last build. Reload to include it.")
+    else:
+        st.sidebar.success(
+            f"Ready: {status.opportunities} opportunities, {status.interactions} interactions."
+        )
+
+
+def render_recommendations(client: ApiClient) -> None:
     st.header("Get Personalized Recommendations")
-    
     col1, col2 = st.columns(2)
-    
+
     with col1:
-        query = st.text_input(" Search Query (optional)", placeholder="e.g., 'Python developer', 'data science'")
+        query = st.text_input(
+            "Search Query (optional)", placeholder="e.g., 'Python developer', 'data science'"
+        )
         user_id = st.number_input("User ID (optional)", min_value=0, step=1, value=0)
         k = st.slider("Number of Recommendations", 1, 20, 5)
-    
-    with col2:
-        alpha = st.slider("Hybrid Weight (Content ↔ Collaborative)", 0.0, 1.0, 0.5, 
-                         help="0.0 = Pure Collaborative, 1.0 = Pure Content-Based")
-        include_reasons = st.checkbox("Show Explanation", value=True)
-    
-    if st.button("Get Recommendations", type="primary"):
-        payload = {
-            "query": query if query.strip() else None,
-            "user_id": int(user_id) if user_id > 0 else None,
-            "k": k,
-            "alpha": alpha,
-            "include_reasons": include_reasons
-        }
-        
-        try:
-            resp = requests.post(f"{API_BASE}/recommend", json=payload, timeout=10)
-            
-            if resp.status_code == 200:
-                results = resp.json()["results"]
-                if results:
-                    st.success(f"Found {len(results)} recommendations")
-                    for i, r in enumerate(results, 1):
-                        with st.container():
-                            st.markdown(f"### {i}. {r['title']}")
-                            st.write(r['description'])
-                            if r.get('score') is not None:
-                                st.progress(min(r['score'], 1.0))
-                            if r.get('reason') and include_reasons:
-                                st.info(f"💡 **Reason:** {r['reason']}")
-                            st.divider()
-                else:
-                    st.warning("No recommendations found. Try adjusting your query or user ID.")
-            else:
-                st.error(f"API Error: {resp.status_code} - {resp.text}")
-        except requests.exceptions.ConnectionError:
-            st.error(" Cannot connect to API. Make sure the FastAPI server is running on http://127.0.0.1:8000")
-        except Exception as e:
-            st.error(f"Error: {e}")
 
-elif page == "Add Opportunity":
+    with col2:
+        alpha = st.slider(
+            "Hybrid Weight (Content ↔ Collaborative)",
+            0.0,
+            1.0,
+            0.5,
+            help="0.0 = Pure Collaborative, 1.0 = Pure Content-Based",
+        )
+        include_reasons = st.checkbox("Show Explanation", value=True)
+
+    if not st.button("Get Recommendations", type="primary"):
+        return
+
+    try:
+        results = client.recommend(
+            query=query if query.strip() else None,
+            user_id=int(user_id) if user_id > 0 else None,
+            k=k,
+            alpha=alpha,
+            include_reasons=include_reasons,
+        )
+    except (ApiError, ApiConnectionError) as exc:
+        show_error(exc)
+        return
+
+    if not results:
+        st.warning("No recommendations found. Try adjusting your query or user ID.")
+        return
+
+    st.success(f"Found {len(results)} recommendations")
+    for position, item in enumerate(results, 1):
+        with st.container():
+            st.markdown(f"### {position}. {item.title}")
+            st.write(item.description)
+            if item.score is not None:
+                st.progress(max(0.0, min(item.score, 1.0)))
+            if item.reason and include_reasons:
+                st.info(f"💡 **Reason:** {item.reason}")
+            st.divider()
+
+
+def render_add_opportunity(client: ApiClient) -> None:
     st.header("Add New Opportunity")
-    
     with st.form("opportunity_form"):
-        opp_id = st.number_input("Opportunity ID", min_value=1, step=1)
+        opportunity_id = st.number_input("Opportunity ID", min_value=1, step=1)
         title = st.text_input("Title *", placeholder="e.g., Senior ML Engineer")
         description = st.text_area("Description *", placeholder="Detailed description...")
-        
+
         col1, col2, col3 = st.columns(3)
         with col1:
             category = st.text_input("Category", placeholder="e.g., Technology")
         with col2:
             location = st.text_input("Location", placeholder="e.g., Remote, New York")
         with col3:
-            opp_type = st.selectbox("Type", ["", "job", "internship", "course", "grant", "event", "freelance"])
-        
-        skills = st.text_input("Skills Required (comma-separated)", placeholder="e.g., Python, TensorFlow, NLP")
-        
-        submitted = st.form_submit_button("Add Opportunity", type="primary")
-        
-        if submitted:
-            if not title or not description:
-                st.error("Title and Description are required")
-            else:
-                payload = {
-                    "opportunity_id": int(opp_id),
-                    "title": title,
-                    "description": description,
-                    "skills_required": [s.strip() for s in skills.split(",") if s.strip()],
-                    "category": category,
-                    "location": location,
-                    "opportunity_type": opp_type
-                }
-                
-                try:
-                    resp = requests.post(f"{API_BASE}/opportunities", json=payload)
-                    if resp.status_code == 200:
-                        st.success(f" Opportunity {opp_id} added! Note: Restart API or call /reload to refresh models.")
-                    else:
-                        st.error(f"Error: {resp.status_code} - {resp.text}")
-                except Exception as e:
-                    st.error(f"Error: {e}")
+            opportunity_type = st.selectbox("Type", OPPORTUNITY_TYPES)
 
-elif page == "Add User":
+        skills = st.text_input(
+            "Skills Required (comma-separated)", placeholder="e.g., Python, TensorFlow, NLP"
+        )
+        submitted = st.form_submit_button("Add Opportunity", type="primary")
+
+    if not submitted:
+        return
+    if not title.strip() or not description.strip():
+        st.error("Title and Description are required")
+        return
+    try:
+        client.create_opportunity(
+            opportunity_id=int(opportunity_id),
+            title=title.strip(),
+            description=description.strip(),
+            skills_required=split_csv(skills),
+            category=category,
+            location=location,
+            opportunity_type=opportunity_type or "",
+        )
+    except (ApiError, ApiConnectionError) as exc:
+        show_error(exc)
+        return
+    st.success(f"Opportunity {int(opportunity_id)} added! {RELOAD_HINT}")
+
+
+def render_add_user(client: ApiClient) -> None:
     st.header("Create User Profile")
-    
     with st.form("user_form"):
         user_id = st.number_input("User ID", min_value=1, step=1)
-        profile_text = st.text_area("Profile Text", placeholder="Describe your background, interests, goals...")
-        skills = st.text_input("Skills (comma-separated)", placeholder="e.g., Python, Machine Learning, SQL")
-        interests = st.text_input("Interests (comma-separated)", placeholder="e.g., AI, Data Science, Web Development")
+        profile_text = st.text_area(
+            "Profile Text", placeholder="Describe your background, interests, goals..."
+        )
+        skills = st.text_input(
+            "Skills (comma-separated)", placeholder="e.g., Python, Machine Learning, SQL"
+        )
+        interests = st.text_input(
+            "Interests (comma-separated)", placeholder="e.g., AI, Data Science, Web Development"
+        )
         experience = st.text_area("Experience", placeholder="Your work/education experience...")
-        
         submitted = st.form_submit_button("Create User", type="primary")
-        
-        if submitted:
-            payload = {
-                "user_id": int(user_id),
-                "profile_text": profile_text,
-                "skills": [s.strip() for s in skills.split(",") if s.strip()],
-                "interests": [s.strip() for s in interests.split(",") if s.strip()],
-                "experience": experience
-            }
-            
-            try:
-                resp = requests.post(f"{API_BASE}/users", json=payload)
-                if resp.status_code == 200:
-                    st.success(f" User {user_id} created!")
-                else:
-                    st.error(f"Error: {resp.status_code} - {resp.text}")
-            except Exception as e:
-                st.error(f"Error: {e}")
 
-elif page == "Record Interaction":
+    if not submitted:
+        return
+    try:
+        client.create_user(
+            user_id=int(user_id),
+            profile_text=profile_text,
+            skills=split_csv(skills),
+            interests=split_csv(interests),
+            experience=experience,
+        )
+    except (ApiError, ApiConnectionError) as exc:
+        show_error(exc)
+        return
+    st.success(f"User {int(user_id)} created! {RELOAD_HINT}")
+
+
+def render_record_interaction(client: ApiClient) -> None:
     st.header("Record User Interaction")
-    
     with st.form("interaction_form"):
         user_id = st.number_input("User ID", min_value=1, step=1)
-        opp_id = st.number_input("Opportunity ID", min_value=1, step=1)
-        event_type = st.selectbox("Event Type", ["view", "click", "save", "apply", "implicit"])
+        opportunity_id = st.number_input("Opportunity ID", min_value=1, step=1)
+        event_type = st.selectbox("Event Type", EVENT_TYPES)
         weight = st.slider("Weight", 0.1, 5.0, 1.0, 0.1, help="Higher weight = stronger signal")
-        
         submitted = st.form_submit_button("Record Interaction", type="primary")
-        
-        if submitted:
-            payload = {
-                "user_id": int(user_id),
-                "opportunity_id": int(opp_id),
-                "event_type": event_type,
-                "weight": float(weight)
-            }
-            
-            try:
-                resp = requests.post(f"{API_BASE}/interactions", json=payload)
-                if resp.status_code == 200:
-                    st.success(" Interaction recorded! Note: Restart API or call /reload to refresh models.")
-                else:
-                    st.error(f"Error: {resp.status_code} - {resp.text}")
-            except Exception as e:
-                st.error(f"Error: {e}")
+
+    if not submitted:
+        return
+    try:
+        client.record_interaction(
+            user_id=int(user_id),
+            opportunity_id=int(opportunity_id),
+            event_type=event_type,
+            weight=float(weight),
+        )
+    except (ApiError, ApiConnectionError) as exc:
+        show_error(exc)
+        return
+    st.success(f"Interaction recorded! {RELOAD_HINT}")
 
 
+def main() -> None:
+    st.set_page_config("Opportunity Recommender", layout="wide")
+    st.title("Opportunity Recommendation System")
+
+    client = get_client()
+    page = render_navigation()
+    if page == "Recommendations":
+        render_recommendations(client)
+    elif page == "Add Opportunity":
+        render_add_opportunity(client)
+    elif page == "Add User":
+        render_add_user(client)
+    else:
+        render_record_interaction(client)
+    render_model_panel(client)
+
+
+if __name__ == "__main__":
+    main()
