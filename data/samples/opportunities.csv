@@ -1,0 +1,21 @@
+opportunity_id,title,description,skills_required,category,location,opportunity_type
+1,Machine Learning Engineer,Build and deploy machine learning models for recommendation and ranking features.,"python, pytorch, mlops",Technology,Remote,job
+2,Deep Learning Research Intern,Assist the research team with computer vision experiments and model evaluation.,"python, pytorch, computer vision",Technology,Pune,internship
+3,NLP Engineer,Develop text classification and search relevance models using transformers.,"python, nlp, transformers",Technology,Bengaluru,job
+4,Applied AI Course,"Hands-on course covering neural networks, training loops and model evaluation.","python, deep learning",Education,Online,course
+5,Kaggle Community Competition,Team competition to build the best forecasting model on a public dataset.,"python, machine learning",Technology,Online,event
+6,Data Analyst,Create dashboards and weekly reports from sales data using SQL and Power BI.,"sql, power bi, excel",Analytics,Mumbai,job
+7,Business Intelligence Intern,"Support the BI team with data cleaning, SQL queries and Tableau dashboards.","sql, tableau, excel",Analytics,Remote,internship
+8,SQL for Analysts Workshop,"Two-day workshop on joins, window functions and query optimisation.","sql, data analysis",Education,Delhi,event
+9,Data Engineer,Design batch data pipelines and maintain the warehouse using Python and SQL.,"python, sql, airflow",Analytics,Hyderabad,job
+10,Frontend Developer,Build responsive web interfaces with React and TypeScript.,"react, typescript, css",Technology,Remote,job
+11,Backend Developer Intern,Write REST APIs in Python and work with relational databases.,"python, fastapi, sql",Technology,Pune,internship
+12,Full Stack Freelance Project,Short contract to build an internal tool with a web front end and an API.,"react, python, fastapi",Technology,Remote,freelance
+13,Cloud Fundamentals Course,"Introductory course on virtual machines, storage and deployment.","aws, cloud",Education,Online,course
+14,Community Outreach Coordinator,Plan volunteer events and coordinate partnerships with local schools.,"communication, event planning",Nonprofit,Delhi,job
+15,Grant Writing Fellowship,Fellowship for writers to prepare funding proposals for education nonprofits.,"writing, research",Nonprofit,Remote,grant
+16,Youth Education Volunteer Drive,Weekend volunteering to teach basic computer skills to school students.,"teaching, communication",Nonprofit,Pune,event
+17,Content Writer,Write blog posts and documentation for a developer tools company.,"writing, seo",Media,Remote,freelance
+18,Public Speaking Bootcamp,"Practice sessions on presentations, storytelling and confidence.","communication, presentation",Education,Mumbai,course
+19,Social Impact Research Grant,Small grant for field research on community education programmes.,"research, writing",Nonprofit,Hyderabad,grant
+20,Event Operations Associate,Handle logistics and registrations for conferences and meetups.,"event planning, operations",Media,Bengaluru,job
