@@ -1,0 +1,37 @@
+# Version control and tooling
+.git
+.github
+.gitignore
+.gitattributes
+.pre-commit-config.yaml
+.editorconfig
+
+# Python artefacts and environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets and local state (never bake these into an image)
+.env
+.env.*
+!.env.example
+data/*.db
+data/*.db-journal
+logs/
+reports/
+
+# Not needed at runtime
+tests/
+docs/
+.vscode/
+.idea/
