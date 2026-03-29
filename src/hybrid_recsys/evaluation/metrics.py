@@ -1,32 +1,31 @@
 import numpy as np
-from typing import List, Set, Union
 
-def precision_at_k(ranked: List[int], relevant: Union[List[int], Set[int]], k: int) -> float:
+
+def precision_at_k(ranked: list[int], relevant: list[int] | set[int], k: int) -> float:
     if k <= 0:
         return 0.0
     ranked_k = ranked[:k]
     relevant = set(relevant)
     return len(set(ranked_k) & relevant) / k
 
-def recall_at_k(ranked: List[int], relevant: Union[List[int], Set[int]], k: int) -> float:
+
+def recall_at_k(ranked: list[int], relevant: list[int] | set[int], k: int) -> float:
     relevant = set(relevant)
     if not relevant or k <= 0:
         return 0.0
     ranked_k = ranked[:k]
     return len(set(ranked_k) & relevant) / len(relevant)
 
-def mrr(ranked: List[int], relevant: Union[List[int], Set[int]]) -> float:
+
+def mrr(ranked: list[int], relevant: list[int] | set[int]) -> float:
     relevant = set(relevant)
     for i, item in enumerate(ranked):
         if item in relevant:
             return 1.0 / (i + 1)
     return 0.0
 
-def average_precision_at_k(
-    ranked: List[int],
-    relevant: Union[List[int], Set[int]],
-    k: int
-) -> float:
+
+def average_precision_at_k(ranked: list[int], relevant: list[int] | set[int], k: int) -> float:
     relevant = set(relevant)
     if not relevant or k <= 0:
         return 0.0
@@ -38,22 +37,20 @@ def average_precision_at_k(
             score += hits / (i + 1)
     return score / min(len(relevant), k)
 
-def ndcg(ranked: List[int], relevant: Union[List[int], Set[int]], k: int) -> float:
+
+def ndcg(ranked: list[int], relevant: list[int] | set[int], k: int) -> float:
     relevant = set(relevant)
     if not relevant or k <= 0:
         return 0.0
     ranked_k = ranked[:k]
-    dcg = sum(
-        (1.0 / np.log2(i + 2))
-        for i, item in enumerate(ranked_k)
-        if item in relevant
-    )
+    dcg = sum((1.0 / np.log2(i + 2)) for i, item in enumerate(ranked_k) if item in relevant)
     ideal_hits = min(len(relevant), k)
     idcg = sum(1.0 / np.log2(i + 2) for i in range(ideal_hits))
 
     return dcg / idcg if idcg > 0 else 0.0
 
-def f1_score_at_k(ranked: List[int], relevant: Union[List[int], Set[int]], k: int) -> float:
+
+def f1_score_at_k(ranked: list[int], relevant: list[int] | set[int], k: int) -> float:
     # F1-score
     p = precision_at_k(ranked, relevant, k)
     r = recall_at_k(ranked, relevant, k)
@@ -61,7 +58,8 @@ def f1_score_at_k(ranked: List[int], relevant: Union[List[int], Set[int]], k: in
         return 0.0
     return 2 * (p * r) / (p + r)
 
-def rmse(predicted: List[float], actual: List[float]) -> float:
+
+def rmse(predicted: list[float], actual: list[float]) -> float:
     # For rating predictions
     if len(predicted) != len(actual):
         raise ValueError("predicted and actual must have same length")
@@ -69,7 +67,8 @@ def rmse(predicted: List[float], actual: List[float]) -> float:
         return 0.0
     return float(np.sqrt(np.mean((np.array(predicted) - np.array(actual)) ** 2)))
 
-def mae(predicted: List[float], actual: List[float]) -> float:
+
+def mae(predicted: list[float], actual: list[float]) -> float:
     # For rating predictions
     if len(predicted) != len(actual):
         raise ValueError("predicted and actual must have same length")

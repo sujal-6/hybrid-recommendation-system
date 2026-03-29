@@ -234,7 +234,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("-k", type=int, default=5, help="List length K (default: 5).")
     parser.add_argument("--split", choices=["random", "leave_one_out"], default="random")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_PATH, help="HTML report path.")
+    parser.add_argument(
+        "--output", type=Path, default=DEFAULT_REPORT_PATH, help="HTML report path."
+    )
     args = parser.parse_args(argv)
 
     settings = get_settings()
