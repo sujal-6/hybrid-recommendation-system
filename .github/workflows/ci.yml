@@ -67,5 +67,6 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install
         run: pip install -e ".[api,ui]" pip-audit
-      - name: pip-audit
-        run: pip-audit --skip-editable
+      # Temporary: pillow 13.0.0 has no upstream fix release yet (CVE-2026-137940).
+      - name: Audit dependencies
+        run: pip-audit --skip-editable --ignore-vuln CVE-2026-137940
